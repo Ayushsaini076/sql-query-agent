@@ -8,28 +8,28 @@ The stack runs **locally only**: native binaries via `observability/run-local.sh
 
 ```mermaid
 flowchart LR
-    client([Browser / curl]) -->|HTTP :8000| app
+    client([Browser / curl]) -->|HTTP :8000| mw
 
-    subgraph app [SQL Query Agent · FastAPI]
+    subgraph api [SQL Query Agent · FastAPI]
         direction TB
-        mw[Request middleware<br/>X-Request-ID · HTTP metrics · request logs]
-        graph[LangGraph nodes<br/>agent.node.* spans]
-        llm[LLM calls<br/>llm.* spans]
-        db[(SQLite<br/>db.sqlite.execute)]
-        mw --> graph --> llm
-        graph --> db
+        mw["Request middleware<br/>X-Request-ID · HTTP metrics · request logs"]
+        nodes["LangGraph nodes<br/>agent.node.* spans"]
+        llmcalls["LLM calls<br/>llm.* spans"]
+        sqlite[("SQLite<br/>db.sqlite.execute")]
+        mw --> nodes --> llmcalls
+        nodes --> sqlite
     end
 
-    app -->|JSON lines → LOG_FILE| file[[observability/logs/sql-agent.log]]
-    file -->|tail| alloy[Grafana Alloy :12345]
-    alloy -->|push| loki[(Loki :3100)]
-    prom[(Prometheus :9090)] -->|scrape /metrics every 5 s| app
-    app -->|OTLP/HTTP :4318| jaeger[(Jaeger :16686)]
+    api -->|JSON lines to LOG_FILE| logfile[["observability/logs/sql-agent.log"]]
+    logfile -->|tail| alloy["Grafana Alloy :12345"]
+    alloy -->|push| loki[("Loki :3100")]
+    prom[("Prometheus :9090")] -->|scrape /metrics every 5 s| api
+    api -->|OTLP/HTTP :4318| jaeger[("Jaeger :16686")]
 
-    grafana[Grafana :3000] --> prom
+    grafana["Grafana :3000"] --> prom
     grafana --> loki
     grafana --> jaeger
-    loki -. trace_id link .-> jaeger
+    loki -.->|trace_id link| jaeger
 ```
 
 | Signal | Produced by the app | Collected by | Stored in | Viewed in |
