@@ -16,3 +16,9 @@ frontend/dist/
 .DS_Store
 .idea/
 .vscode/
+
+# Observability (local stack state, app log files, machine-specific binary paths)
+observability/.run/
+observability/data/
+observability/logs/
+observability/.env.local

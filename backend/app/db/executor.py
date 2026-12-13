@@ -15,6 +15,8 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from app.observability.instrumentation import sql_execution
+
 _ALLOWED_ACTIONS = {
     sqlite3.SQLITE_SELECT,
     sqlite3.SQLITE_READ,
@@ -87,6 +89,12 @@ class ReadOnlyDatabase:
             conn.close()
 
     def execute(self, sql: str, *, max_rows: int = 200, timeout_s: float | None = None) -> QueryResult:
+        with sql_execution(timeout_errors=(QueryTimeout,)) as record:
+            result = self._execute(sql, max_rows=max_rows, timeout_s=timeout_s)
+            record.elapsed_ms, record.row_count, record.truncated = result.elapsed_ms, result.row_count, result.truncated
+            return result
+
+    def _execute(self, sql: str, *, max_rows: int, timeout_s: float | None) -> QueryResult:
         conn = self._connect()
         self._with_deadline(conn, timeout_s or self.timeout_s)
         start = time.perf_counter()

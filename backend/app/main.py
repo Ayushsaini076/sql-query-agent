@@ -7,16 +7,17 @@ import json
 import logging
 import re
 import time
+import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Annotated, Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sse_starlette.sse import EventSourceResponse
 
 from app.agent.graph import NODE_LABELS, build_graph
@@ -27,6 +28,12 @@ from app.config import Settings, get_settings
 from app.db.catalog import SchemaCatalog
 from app.db.executor import ReadOnlyDatabase
 from app.db.seed import build_database
+from app.observability.context import REQUEST_ID_HEADER, get_request_id
+from app.observability.instrumentation import agent_run
+from app.observability.logging import configure_logging
+from app.observability.metrics import render_metrics
+from app.observability.middleware import RequestObservabilityMiddleware
+from app.observability.tracing import current_trace_id, flush_tracing, instrument_fastapi, setup_tracing
 
 logger = logging.getLogger("sql_agent")
 SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -37,6 +44,12 @@ class ChatRequest(BaseModel):
     session_id: str = Field(description="Client-generated conversation id")
     message: str
     execute: bool = True
+
+
+class AskRequest(BaseModel):
+    """One-shot question for scripts and other services; no conversation state is kept."""
+
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
 
 class RateLimiter:
@@ -60,6 +73,7 @@ class RateLimiter:
 def create_app(settings: Settings | None = None, *, llm=None, fast_llm=None) -> FastAPI:
     """Build the app. `llm`/`fast_llm` can be injected (tests); otherwise they come from settings."""
     settings = settings or get_settings()
+    configure_logging(service=settings.service_name, level=settings.log_level, log_file=settings.log_file)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -82,12 +96,23 @@ def create_app(settings: Settings | None = None, *, llm=None, fast_llm=None) -> 
                     max_input_chars=settings.max_input_chars, max_result_rows=settings.max_result_rows,
                 )
                 app.state.graph = build_graph(nodes, saver)
+            logger.info("app_started", extra={"llm_ready": app.state.llm_ready, "provider": settings.llm_provider})
             yield
+        if settings.observability_enabled:
+            flush_tracing()
 
     app = FastAPI(title="SQL Query Agent", version="1.0.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"],
+        expose_headers=[REQUEST_ID_HEADER],
     )
+    if settings.observability_enabled:
+        app.add_middleware(RequestObservabilityMiddleware)
+        provider = setup_tracing(
+            service_name=settings.service_name, otlp_endpoint=settings.otlp_endpoint,
+            console=settings.otel_console_export,
+        )
+        instrument_fastapi(app, provider)  # its server span wraps the middleware above
     limiter = RateLimiter(settings.rate_limit_per_minute)
     session_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
@@ -100,13 +125,17 @@ def create_app(settings: Settings | None = None, *, llm=None, fast_llm=None) -> 
         chain = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
         return chain[-hops] if len(chain) >= hops else peer
 
-    def _prepare(request: Request, body: ChatRequest):
-        if not SESSION_ID.match(body.session_id):
-            raise HTTPException(422, "Invalid session_id.")
+    def _ready_graph(request: Request):
         graph = request.app.state.graph
         if graph is None:
             raise HTTPException(503, "The language model is not configured on the server (missing API key).")
         limiter.check(_client_key(request))
+        return graph
+
+    def _prepare(request: Request, body: ChatRequest):
+        if not SESSION_ID.match(body.session_id):
+            raise HTTPException(422, "Invalid session_id.")
+        graph = _ready_graph(request)
         if session_locks[body.session_id].locked():
             raise HTTPException(409, "This conversation is still answering the previous message.")
         return graph, {"configurable": {"thread_id": body.session_id}}
@@ -122,6 +151,21 @@ def create_app(settings: Settings | None = None, *, llm=None, fast_llm=None) -> 
             "fallback_provider": settings.llm_fallback_provider if settings.fallback_configured else None,
         }
 
+    @app.get("/health")
+    async def health_check(request: Request) -> JSONResponse:
+        """Health for load balancers and scripts: 503 unless the agent can answer questions."""
+        ready = getattr(request.app.state, "graph", None) is not None
+        return JSONResponse(
+            {"status": "ok" if ready else "degraded", "llm_ready": request.app.state.llm_ready},
+            status_code=200 if ready else 503,
+        )
+
+    if settings.observability_enabled:
+        @app.get("/metrics", include_in_schema=False)
+        async def metrics() -> Response:
+            body, content_type = render_metrics()
+            return Response(body, media_type=content_type)
+
     @app.get("/api/schema")
     async def schema(request: Request) -> dict:
         return request.app.state.catalog.to_dict()
@@ -131,11 +175,29 @@ def create_app(settings: Settings | None = None, *, llm=None, fast_llm=None) -> 
         graph, config = _prepare(request, body)
         async with session_locks[body.session_id]:
             try:
-                state = await graph.ainvoke(new_turn(body.message, execute=body.execute), config)
+                with agent_run("chat") as run:
+                    state = await graph.ainvoke(new_turn(body.message, execute=body.execute), config)
+                    run.complete(state["response"])
             except Exception as exc:
-                logger.exception("agent run failed")
                 raise HTTPException(502, _friendly_error(exc)) from exc
         return state["response"]
+
+    @app.post("/ask")
+    async def ask(request: Request, body: AskRequest) -> dict:
+        """Answer one question with the same graph as /api/chat, then discard the conversation.
+        Each call gets its own thread id, so concurrent calls never share state or locks."""
+        graph = _ready_graph(request)
+        thread_id = f"ask-{uuid.uuid4().hex}"
+        config = {"configurable": {"thread_id": thread_id}}
+        try:
+            with agent_run("ask") as run:
+                state = await graph.ainvoke(new_turn(body.question, execute=True), config)
+                run.complete(state["response"])
+        except Exception as exc:
+            raise HTTPException(502, _friendly_error(exc)) from exc
+        finally:
+            await request.app.state.checkpointer.adelete_thread(thread_id)
+        return {"request_id": get_request_id(), "trace_id": current_trace_id(), "response": state["response"]}
 
     @app.post("/api/chat/stream")
     async def chat_stream(request: Request, body: ChatRequest) -> EventSourceResponse:
@@ -150,23 +212,24 @@ def create_app(settings: Settings | None = None, *, llm=None, fast_llm=None) -> 
 
     async def _run(graph, config, body: ChatRequest) -> AsyncIterator[dict[str, str]]:
         try:
-            async for mode, payload in graph.astream(
-                new_turn(body.message, execute=body.execute), config, stream_mode=["updates", "messages"],
-            ):
-                if mode == "messages":
-                    chunk, meta = payload
-                    if meta.get("langgraph_node") in STREAMED_NODES:
-                        text = message_text(chunk)
-                        if text:
-                            yield _sse("token", {"node": meta["langgraph_node"], "text": text})
-                    continue
-                for node, update in payload.items():
-                    if node in NODE_LABELS:
-                        yield _sse("step", {"node": node, "label": NODE_LABELS[node], "detail": _step_detail(node, update or {})})
-            state = await graph.aget_state(config)
+            with agent_run("chat_stream") as run:
+                async for mode, payload in graph.astream(
+                    new_turn(body.message, execute=body.execute), config, stream_mode=["updates", "messages"],
+                ):
+                    if mode == "messages":
+                        chunk, meta = payload
+                        if meta.get("langgraph_node") in STREAMED_NODES:
+                            text = message_text(chunk)
+                            if text:
+                                yield _sse("token", {"node": meta["langgraph_node"], "text": text})
+                        continue
+                    for node, update in payload.items():
+                        if node in NODE_LABELS:
+                            yield _sse("step", {"node": node, "label": NODE_LABELS[node], "detail": _step_detail(node, update or {})})
+                state = await graph.aget_state(config)
+                run.complete(state.values["response"])
             yield _sse("result", state.values["response"])
         except Exception as exc:
-            logger.exception("agent stream failed")
             yield _sse("error", {"message": _friendly_error(exc)})
 
     @app.delete("/api/sessions/{session_id}")

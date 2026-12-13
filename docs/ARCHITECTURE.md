@@ -5,7 +5,7 @@ This document covers how a request moves through the system, the design decision
 ## Request lifecycle
 
 1. The UI `POST`s `{session_id, message, execute}` to `/api/chat/stream`.
-2. FastAPI checks the session id and rate limit, then calls `graph.astream(new_turn(message), {"thread_id": session_id}, stream_mode=["updates", "messages"])`.
+2. The observability middleware assigns the request an `X-Request-ID` (inside an OpenTelemetry server span). FastAPI then checks the session id and rate limit, and calls `graph.astream(new_turn(message), {"thread_id": session_id}, stream_mode=["updates", "messages"])`.
 3. The checkpointer loads the conversation (`messages`, `last_sql`). `new_turn()` resets every per-turn field, so state from an earlier turn cannot leak into routing.
 4. As each node finishes, an `updates` chunk becomes a `step` SSE event (label plus a short detail such as `failed (attempt 1): Table 'Employee' does not exist`). The UI renders these as a live "agent workflow" trace.
 5. Tokens from the `generate_explanation` and `answer_question` nodes are forwarded as `token` events (LangGraph `messages` stream mode, filtered by `langgraph_node`).
@@ -52,6 +52,16 @@ SSE event types:
 
 **Conversation memory.** The `AsyncSqliteSaver` checkpointer stores LangGraph state per `thread_id` (the UI's conversation UUID). Prompts get the last 6 turns, with each assistant turn summarised as its headline plus SQL, which keeps prompts short while giving follow-ups what they need.
 
+## Observability
+
+Details, metrics reference and run instructions are in [OBSERVABILITY.md](OBSERVABILITY.md). In brief:
+
+- **Code.** Everything lives in `backend/app/observability/`, and the rest of the app touches it only at a few seams. `main.py` adds the middleware, `/ask`, `/health` and `/metrics`. `graph.py` wraps each node with `traced_node` when the graph is built. `llm.py` routes every model call through `observe_llm_call` (and counts fallbacks). `executor.py` wraps `execute()` in `sql_execution`.
+- **Correlation.** Each request gets an `X-Request-ID` (a validated client value or a UUID) held in a `ContextVar`, and an OpenTelemetry trace. Every JSON log line carries both ids, so a response header leads to its log lines and from there to its span waterfall.
+- **Traces mirror the graph.** `POST /ask` → `agent.run` → one `agent.node.<name>` span per node that actually ran, with `llm.structured_output` / `llm.chat` and `db.sqlite.execute` as children. Spans carry only bounded attributes (intent, attempt, row count, elapsed time), never questions, SQL or results.
+- **Metrics with bounded labels.** HTTP requests and latency by route template, agent runs by outcome, latency and errors per node, LLM calls and fallbacks by provider and role, and SQL executions by outcome.
+- **Local stack.** Alloy tails the JSON log file into Loki, Prometheus scrapes `/metrics`, the app sends OTLP to Jaeger, and Grafana shows all three on one dashboard. The Render deployment runs without the stack: logs go to stdout and traces aren't exported.
+
 ## Failure handling
 
 | Situation | Behaviour |
@@ -62,6 +72,7 @@ SSE event types:
 | Query times out or fails at runtime | SQL and explanation are still returned, along with the execution error |
 | Provider error (rate limit, auth, timeout) | Retried once on `LLM_FALLBACK_PROVIDER` if configured; otherwise, or if that also fails, an SSE `error` event with a friendly message, and the UI offers Retry |
 | Page reload during a request | Pending messages are marked interrupted when history is restored |
+| Trace collector (Jaeger) unreachable | Spans are dropped by the background exporter; requests and logs are unaffected |
 
 ## Testing strategy
 
@@ -69,4 +80,5 @@ SSE event types:
 
 - **Unit:** validator cases (valid queries, every destructive form including writes in CTEs, unknown names, syntax, join rules), executor read-only enforcement and limits, guard patterns, retrieval, analyzer cost and index advice.
 - **Integration:** every graph path (generate, follow-up, self-correction, max attempts, destructive SQL from the model, refusals, guard-before-LLM, clarification, unanswerable, debug, optimize with equivalence, explain previous, execution off, schema questions) and the HTTP/SSE API including rate limiting.
+- **Observability:** request ids (validation, propagation, isolation under concurrency), JSON log fields and the no-secrets rule, span hierarchy and error marking via an in-memory exporter, metric increments and label hygiene, `/ask`, `/health` and `/metrics`, and an injected LLM timeout that must surface in the response, logs, metrics and trace.
 - **Provider configuration:** per-provider defaults, aliases and credentials, effort mapping for Gemini and Groq, and the fallback wrapper (a failing primary falls back for both structured and text calls; a healthy primary never touches the fallback).

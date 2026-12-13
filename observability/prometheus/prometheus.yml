@@ -1,0 +1,11 @@
+# Prometheus scrape config for running the app and Prometheus directly on this machine
+# (observability/run-local.sh). docker-compose.yml uses prometheus.docker.yml instead.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "sql-query-agent"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["localhost:8000"]

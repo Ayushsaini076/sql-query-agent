@@ -1,0 +1,46 @@
+# Grafana datasources for the SQL agent. Loki log lines link to their Jaeger trace (trace_id),
+# and Jaeger spans link back to their logs. URLs come from the environment:
+# docker-compose.yml sets them; observability/grafana/provision.py fills in local defaults.
+# ("$$" is a literal "$" in provisioning files.)
+apiVersion: 1
+
+datasources:
+  - name: Prometheus (SQL agent)
+    uid: sql-agent-prometheus
+    type: prometheus
+    access: proxy
+    url: ${PROMETHEUS_URL}
+    jsonData:
+      timeInterval: 5s
+
+  - name: Loki (SQL agent)
+    uid: sql-agent-loki
+    type: loki
+    access: proxy
+    url: ${LOKI_URL}
+    jsonData:
+      derivedFields:
+        - name: TraceID
+          matcherType: label
+          matcherRegex: trace_id
+          datasourceUid: sql-agent-jaeger
+          url: "$${__value.raw}"
+          urlDisplayLabel: Open trace in Jaeger
+        # Jaeger 2.2x serves trace search only on /api/v3, which Grafana's Jaeger datasource may not
+        # use; this link opens the trace in Jaeger's own UI (as reached from the browser) regardless.
+        - name: TraceID (Jaeger UI)
+          matcherType: label
+          matcherRegex: trace_id
+          url: "http://localhost:16686/trace/$${__value.raw}"
+          urlDisplayLabel: Open in Jaeger UI
+
+  - name: Jaeger (SQL agent)
+    uid: sql-agent-jaeger
+    type: jaeger
+    access: proxy
+    url: ${JAEGER_URL}
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: sql-agent-loki
+        customQuery: true
+        query: '{service_name="sql-query-agent"} | trace_id="$${__span.traceId}"'

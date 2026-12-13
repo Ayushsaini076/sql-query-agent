@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Callable, TypeVar
 
 from langchain.chat_models import init_chat_model
@@ -11,11 +10,10 @@ from langchain_core.messages import BaseMessage
 from pydantic import BaseModel
 
 from app.config import Settings
+from app.observability.instrumentation import observe_llm_call, record_llm_fallback
 
 T = TypeVar("T", bound=BaseModel)
 R = TypeVar("R")
-
-logger = logging.getLogger("sql_agent")
 
 # Providers with native JSON-schema structured output. Claude Opus 5.5 / Sonnet 5.5 reject
 # forced tool choice, so the tool-calling fallback is only used for other providers.
@@ -28,23 +26,30 @@ class FallbackLLM:
     """A primary chat model plus a backup from another provider. A call that fails on the primary
     (rate limit, timeout, outage, rejected key) is retried once on the backup."""
 
-    def __init__(self, primary: BaseChatModel, fallback: BaseChatModel, fallback_provider: str):
+    def __init__(
+        self, primary: BaseChatModel, fallback: BaseChatModel, fallback_provider: str, primary_provider: str = "primary"
+    ):
         self.primary = primary
         self.fallback = fallback
         self.fallback_provider = fallback_provider
+        self.primary_provider = primary_provider
 
     def invoke(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> BaseMessage:
         return _try_with_fallback(
             lambda: self.primary.invoke(messages, *args, **kwargs),
             lambda: self.fallback.invoke(messages, *args, **kwargs),
+            primary_provider=self.primary_provider, fallback_provider=self.fallback_provider,
         )
 
 
-def _try_with_fallback(primary: Callable[[], R], fallback: Callable[[], R]) -> R:
+def _try_with_fallback(
+    primary: Callable[[], R], fallback: Callable[[], R], *, primary_provider: str, fallback_provider: str
+) -> R:
     try:
         return primary()
     except Exception as exc:
-        logger.warning("primary LLM call failed (%s: %s); retrying on the fallback provider", type(exc).__name__, exc)
+        # Only the exception class is logged: provider error messages can echo request content.
+        record_llm_fallback(primary_provider, fallback_provider, exc)
         return fallback()
 
 
@@ -52,9 +57,9 @@ def create_models(settings: Settings) -> tuple[BaseChatModel | FallbackLLM, Base
     """Main and fast models, each backed by the fallback provider when one is configured."""
     main, fast = create_chat_model(settings), create_chat_model(settings, fast=True)
     if settings.fallback_configured:
-        provider = settings.llm_fallback_provider
-        main = FallbackLLM(main, create_chat_model(settings, fallback=True), provider)
-        fast = FallbackLLM(fast, create_chat_model(settings, fast=True, fallback=True), provider)
+        provider, primary = settings.llm_fallback_provider, settings.llm_provider
+        main = FallbackLLM(main, create_chat_model(settings, fallback=True), provider, primary)
+        fast = FallbackLLM(fast, create_chat_model(settings, fast=True, fallback=True), provider, primary)
     return main, fast
 
 
@@ -98,14 +103,37 @@ def create_chat_model(settings: Settings, *, fast: bool = False, fallback: bool 
 
 
 def structured_call(
-    model: BaseChatModel | FallbackLLM, schema: type[T], messages: list[BaseMessage], provider: str
+    model: BaseChatModel | FallbackLLM, schema: type[T], messages: list[BaseMessage], provider: str,
+    *, role: str = "main",
 ) -> T:
+    """Structured-output call; `role` ("main" or "fast") labels its span and metrics."""
+    return _observed_call(
+        model, provider, role, "structured_output",
+        lambda m, p: _structured_call(m, schema, messages, p),
+    )
+
+
+def chat_call(
+    model: BaseChatModel | FallbackLLM, messages: list[BaseMessage], provider: str, *, role: str = "main"
+) -> BaseMessage:
+    """Plain chat completion (streamed to the UI by LangGraph when the graph is streamed)."""
+    return _observed_call(model, provider, role, "chat", lambda m, _p: m.invoke(messages))
+
+
+def _observed_call(
+    model: BaseChatModel | FallbackLLM, provider: str, role: str, operation: str,
+    call: Callable[[BaseChatModel, str], R],
+) -> R:
     if isinstance(model, FallbackLLM):
+        backup = model.fallback_provider
         return _try_with_fallback(
-            lambda: _structured_call(model.primary, schema, messages, provider),
-            lambda: _structured_call(model.fallback, schema, messages, model.fallback_provider),
+            lambda: observe_llm_call(lambda: call(model.primary, provider), provider=provider, role=role,
+                                     operation=operation),
+            lambda: observe_llm_call(lambda: call(model.fallback, backup), provider=backup, role=role,
+                                     operation=operation, fallback=True),
+            primary_provider=provider, fallback_provider=backup,
         )
-    return _structured_call(model, schema, messages, provider)
+    return observe_llm_call(lambda: call(model, provider), provider=provider, role=role, operation=operation)
 
 
 def _structured_call(model: BaseChatModel, schema: type[T], messages: list[BaseMessage], provider: str) -> T:

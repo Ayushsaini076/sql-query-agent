@@ -34,6 +34,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.agent.nodes import SQLAgentNodes
 from app.agent.state import AgentState
+from app.observability.instrumentation import traced_node
 
 # Human-readable progress labels, streamed to the UI as each node finishes.
 NODE_LABELS = {
@@ -94,7 +95,8 @@ def _after_generate(state: AgentState) -> str:
 def build_graph(nodes: SQLAgentNodes, checkpointer: BaseCheckpointSaver | None = None):
     g = StateGraph(AgentState)
     for name in NODE_LABELS:
-        g.add_node(name, getattr(nodes, name))
+        # Each node runs inside an `agent.node.<name>` span with latency/error metrics.
+        g.add_node(name, traced_node(name, getattr(nodes, name)))
 
     g.add_edge(START, "guard_input")
     g.add_conditional_edges("guard_input", _after_guard, ["refuse", "classify_intent"])

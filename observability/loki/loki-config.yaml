@@ -1,0 +1,43 @@
+# Single-process Loki with filesystem storage, for local use.
+# Start with -config.expand-env=true so the ${VAR:-default} values below are resolved.
+auth_enabled: false
+
+server:
+  http_listen_address: ${LOKI_LISTEN_ADDRESS:-127.0.0.1}
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: warn
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: ${LOKI_DATA_DIR:-/tmp/sql-agent-loki}
+  storage:
+    filesystem:
+      chunks_directory: ${LOKI_DATA_DIR:-/tmp/sql-agent-loki}/chunks
+      rules_directory: ${LOKI_DATA_DIR:-/tmp/sql-agent-loki}/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  allow_structured_metadata: true  # request_id / trace_id are sent as structured metadata
+  retention_period: 168h
+
+compactor:
+  working_directory: ${LOKI_DATA_DIR:-/tmp/sql-agent-loki}/compactor
+  retention_enabled: true
+  delete_request_store: filesystem
+
+analytics:
+  reporting_enabled: false

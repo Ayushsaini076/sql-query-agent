@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: sql-query-agent
+    folder: SQL Query Agent
+    type: file
+    disableDeletion: false
+    options:
+      path: /var/lib/grafana/dashboards

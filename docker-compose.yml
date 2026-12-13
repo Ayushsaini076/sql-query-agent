@@ -1,3 +1,9 @@
+# The SQL agent plus its observability stack.
+#   docker compose up --build
+# App http://localhost:8000 · Grafana http://localhost:3001 (admin/admin) · Prometheus http://localhost:9090
+# Jaeger http://localhost:16686 · Loki http://localhost:3100 · Alloy http://localhost:12345
+# The observability services are for local use: don't expose them publicly without access control.
+# Render deploys only the app image; without OTEL_EXPORTER_OTLP_ENDPOINT it just doesn't export traces.
 services:
   sql-agent:
     build: .
@@ -5,4 +11,85 @@ services:
       - "8000:8000"
     env_file:
       - backend/.env
+    environment:
+      LOG_FILE: /var/log/sql-agent/sql-agent.log   # tailed by Alloy into Loki
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    volumes:
+      - app-logs:/var/log/sql-agent
+    depends_on:
+      - jaeger
+      - alloy
+      - prometheus
     restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "16686:16686"   # UI
+      - "4318:4318"     # OTLP/HTTP ingest
+
+  prometheus:
+    image: prom/prometheus:v3.9.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./observability/prometheus/prometheus.docker.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+
+  loki:
+    image: grafana/loki:3.6.3
+    command:
+      - -config.file=/etc/loki/loki-config.yaml
+      - -config.expand-env=true
+    environment:
+      LOKI_LISTEN_ADDRESS: 0.0.0.0
+      LOKI_DATA_DIR: /loki
+    volumes:
+      - ./observability/loki/loki-config.yaml:/etc/loki/loki-config.yaml:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+
+  alloy:
+    image: grafana/alloy:v1.12.2
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --storage.path=/var/lib/alloy/data
+      - --server.http.listen-addr=0.0.0.0:12345
+    environment:
+      SQL_AGENT_LOG_GLOB: /var/log/sql-agent/*.log
+      LOKI_URL: http://loki:3100
+    volumes:
+      - ./observability/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - app-logs:/var/log/sql-agent:ro
+    ports:
+      - "12345:12345"
+    depends_on:
+      - loki
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+      JAEGER_URL: http://jaeger:16686
+      # Jaeger 2.2x answers search only on /api/v3; this makes Grafana's Jaeger datasource use it.
+      GF_FEATURE_TOGGLES_ENABLE: jaegerEnableGrpcEndpoint
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3001:3000"   # 3001 so it doesn't clash with a Grafana already running on 3000
+    depends_on:
+      - prometheus
+      - loki
+      - jaeger
+
+volumes:
+  app-logs:
+  prometheus-data:
+  loki-data:

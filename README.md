@@ -8,7 +8,7 @@ Built with **LangGraph** (orchestration), **FastAPI** (API + SSE streaming), **R
 |---|---|
 | **Live demo** | _https://&lt;your-service&gt;.onrender.com_ (no login required) |
 | **Demo video** | _link to the 3–5 minute walkthrough_ |
-| **Docs** | [Architecture](docs/ARCHITECTURE.md) · [Prompts](docs/PROMPTS.md) · [Sample schema](docs/SCHEMA.md) · [Demo script](docs/DEMO_SCRIPT.md) |
+| **Docs** | [Architecture](docs/ARCHITECTURE.md) · [Prompts](docs/PROMPTS.md) · [Sample schema](docs/SCHEMA.md) · [Demo script](docs/DEMO_SCRIPT.md) · [Observability](docs/OBSERVABILITY.md) |
 
 > The free Render instance sleeps after 15 minutes idle; the first request can take about a minute to wake it. The demo runs on Groq's free tier with an automatic fallback to Gemini.
 
@@ -28,7 +28,7 @@ Built with **LangGraph** (orchestration), **FastAPI** (API + SSE streaming), **R
 | Out-of-scope refusal | Router classifies scope; fixed refusal text from the spec |
 | Ambiguity | Router or generator asks a clarifying question instead of guessing |
 
-**Bonus features implemented:** SQL execution (read-only, row cap, timeout) · follow-up support · query cost estimation from the SQLite query plan · syntax highlighting · SQLite / PostgreSQL / MySQL output · CSV export · download `.sql` · prompt-injection protection · dark mode · resizable and collapsible panels · streaming responses · four LLM providers (Claude, OpenAI, Gemini, Groq) with automatic fallback to a second provider · Docker deployment on Render's free tier · 123 unit and integration tests.
+**Bonus features implemented:** SQL execution (read-only, row cap, timeout) · follow-up support · query cost estimation from the SQLite query plan · syntax highlighting · SQLite / PostgreSQL / MySQL output · CSV export · download `.sql` · prompt-injection protection · dark mode · resizable and collapsible panels · streaming responses · four LLM providers (Claude, OpenAI, Gemini, Groq) with automatic fallback to a second provider · Docker deployment on Render's free tier · observability (JSON logs with request/trace ids, Prometheus metrics, OpenTelemetry traces; Loki/Alloy/Prometheus/Jaeger/Grafana stack) · 156 unit and integration tests.
 
 ---
 
@@ -150,16 +150,24 @@ npm install
 npm run dev                     # http://localhost:5173 (proxies /api to :8000)
 ```
 
-**Single container** (serves the built UI and the API on one port):
+**Docker** (serves the built UI and the API on one port, plus the observability stack):
 
 ```bash
-docker compose up --build       # http://localhost:8000, reads backend/.env
+docker compose up --build       # app http://localhost:8000 (reads backend/.env), Grafana http://localhost:3001
+```
+
+**Observability stack** (logs, metrics, traces in Grafana; see [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md)):
+
+```bash
+observability/run-local.sh start     # Loki, Alloy, Prometheus, Jaeger (paths in observability/.env.local)
+cd backend && LOG_FILE=../observability/logs/sql-agent.log OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  uvicorn app.main:app --port 8000 --no-access-log
 ```
 
 **Tests** (no API key needed; the LLM is replaced by a scripted fake):
 
 ```bash
-cd backend && pytest            # 123 tests: validator, executor, guards, retrieval, analyzer, graph flows, API/SSE
+cd backend && pytest            # 156 tests: validator, executor, guards, retrieval, analyzer, graph flows, API/SSE, observability
 ```
 
 ### Deploy to Render
@@ -192,8 +200,9 @@ The free instance (512 MB RAM, 0.1 CPU) sleeps after 15 minutes without traffic 
 ```
 backend/
   app/
-    main.py              FastAPI app: SSE streaming, rate limiting, static frontend
+    main.py              FastAPI app: SSE streaming, rate limiting, /ask, /health, /metrics, static frontend
     config.py            Settings from environment
+    observability/       Request ids, JSON logs, Prometheus metrics, OpenTelemetry tracing
     agent/
       graph.py           LangGraph StateGraph wiring and routing
       nodes.py           Node implementations
@@ -214,7 +223,8 @@ backend/
   scripts/generate_docs.py
   tests/                 Unit + integration tests with a scripted LLM
 frontend/src/            React + TypeScript UI (resizable, collapsible side panels)
-docs/                    Architecture, prompts, schema, demo script
+observability/           Local stack: Alloy, Loki, Prometheus configs, Grafana dashboard + provisioning, run-local.sh
+docs/                    Architecture, observability, prompts, schema, demo script
 Dockerfile · docker-compose.yml · render.yaml
 ```
 

@@ -71,6 +71,19 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:5173"]
     static_dir: Path = BACKEND_DIR / "static"
 
+    # --- Observability -------------------------------------------------------
+    # JSON logs, /metrics and tracing. Traces are exported only when an OTLP endpoint is set,
+    # so the app runs unchanged without a collector (e.g. on Render).
+    observability_enabled: bool = True
+    service_name: str = "sql-query-agent"
+    log_level: str = "INFO"
+    log_file: Path | None = None  # also write JSON logs here (for Alloy to tail); stdout always
+    # OTLP/HTTP base URL, e.g. http://localhost:4318 (Alloy) or http://jaeger:4318.
+    otlp_endpoint: str | None = Field(
+        default=None, validation_alias=AliasChoices("otlp_endpoint", "otel_exporter_otlp_endpoint"),
+    )
+    otel_console_export: bool = False  # print spans to stdout (local debugging only)
+
     @field_validator("llm_provider", "llm_fallback_provider")
     @classmethod
     def _normalize_provider(cls, value: str | None) -> str | None:

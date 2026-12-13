@@ -22,11 +22,13 @@ COPY --from=frontend /app/frontend/dist ./static
 # Build the sample database at image build time, then drop root.
 RUN python -m app.db.seed --force \
     && useradd --create-home --uid 10001 app \
-    && chown -R app:app /app/data
+    && mkdir -p /var/log/sql-agent \
+    && chown -R app:app /app/data /var/log/sql-agent
 USER app
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/api/health', timeout=4)"
 
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --no-proxy-headers"]
+# Request logging comes from the app as JSON (http_request_completed), so uvicorn's access log is off.
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --no-proxy-headers --no-access-log"]

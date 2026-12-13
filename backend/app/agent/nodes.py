@@ -20,7 +20,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 
 from app.agent import prompts
 from app.agent.guards import check_input, contains_destructive_sql
-from app.agent.llm import message_text, structured_call
+from app.agent.llm import chat_call, message_text, structured_call
 from app.agent.models import DebugResult, IntentDecision, OptimizationResult, SQLDraft
 from app.agent.retrieval import SchemaRetriever
 from app.agent.state import AgentState
@@ -82,6 +82,7 @@ class SQLAgentNodes:
                 )),
             ],
             self.provider,
+            role="fast",
         )
         intent = decision.intent
         update: dict[str, Any] = {
@@ -292,12 +293,12 @@ class SQLAgentNodes:
             context.append("This is the corrected version of the user's query.")
         if state["intent"] == "optimize_sql":
             context.append("This is the optimized version of the user's query.")
-        reply = self.fast_llm.invoke([
+        reply = chat_call(self.fast_llm, [
             SystemMessage(prompts.EXPLAIN_SYSTEM),
             HumanMessage(prompts.EXPLAIN_USER.format(
                 question=state["question"], sql=state["final_sql"], context="\n".join(context) or "(none)",
             )),
-        ])
+        ], self.provider, role="fast")
         return {"explanation": message_text(reply).strip()}
 
     # =========================================================== terminal nodes
@@ -353,12 +354,12 @@ class SQLAgentNodes:
         return self._finish(state, {"type": "clarification", "message": message}, message)
 
     def answer_question(self, state: AgentState) -> dict:
-        reply = self.llm.invoke([
+        reply = chat_call(self.llm, [
             SystemMessage(prompts.DB_QUESTION_SYSTEM.format(
                 schema=self.catalog.render(), relationships=self.catalog.render_relationships(),
             )),
             HumanMessage(prompts.DB_QUESTION_USER.format(history=self._history(state), question=state["question"])),
-        ])
+        ], self.provider)
         text = self._validate_sql_blocks(message_text(reply).strip())
         return self._finish(state, {"type": "answer", "message": text}, text)
 

@@ -1,0 +1,61 @@
+// Grafana Alloy: tail the SQL agent's JSON log file and ship it to Loki.
+//
+// Environment (defaults suit run-local.sh; docker-compose.yml overrides them):
+//   SQL_AGENT_LOG_GLOB  files to tail             (default: observability/logs/*.log, relative to the cwd)
+//   LOKI_URL            Loki base URL             (default: http://localhost:3100)
+
+local.file_match "sql_agent" {
+  path_targets = [{
+    __path__ = coalesce(sys.env("SQL_AGENT_LOG_GLOB"), "observability/logs/*.log"),
+    job      = "sql-query-agent",
+  }]
+  sync_period = "5s"
+}
+
+loki.source.file "sql_agent" {
+  targets       = local.file_match.sql_agent.targets
+  tail_from_end = true
+  forward_to    = [loki.process.sql_agent.receiver]
+}
+
+loki.process "sql_agent" {
+  // Each line is one JSON object written by app/observability/logging.py.
+  stage.json {
+    expressions = {
+      timestamp  = "timestamp",
+      level      = "level",
+      service    = "service",
+      request_id = "request_id",
+      trace_id   = "trace_id",
+    }
+  }
+
+  stage.timestamp {
+    source = "timestamp"
+    format = "RFC3339Nano"
+  }
+
+  // Labels must stay low-cardinality: level and service only.
+  stage.labels {
+    values = {
+      level        = "",
+      service_name = "service",
+    }
+  }
+
+  // Per-request ids are structured metadata: filterable in LogQL without creating streams.
+  stage.structured_metadata {
+    values = {
+      request_id = "",
+      trace_id   = "",
+    }
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = coalesce(sys.env("LOKI_URL"), "http://localhost:3100") + "/loki/api/v1/push"
+  }
+}
